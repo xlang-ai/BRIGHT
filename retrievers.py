@@ -11,7 +11,7 @@ import voyageai
 from tqdm import tqdm,trange
 import torch.nn.functional as F
 from gritlm import GritLM
-from openai import BadRequestError, OpenAI
+from openai import APIConnectionError, APIStatusError, BadRequestError, OpenAI
 from transformers import AutoTokenizer, AutoModel
 from InstructorEmbedding import INSTRUCTOR
 
@@ -54,12 +54,24 @@ def get_embedding_google(texts,task,model,dimensionality=768):
 
 def get_embedding_openai(texts, openai_client,tokenizer,model="text-embedding-3-large"):
     texts = [json.dumps(text.replace("\n", " ")) for text in texts]
-    threshold = 6000
-    max_attempts = 5
-    for attempt in range(max_attempts):
+    shortening_thresholds = iter(range(5500, 3500, -500))
+    for retries_remaining in range(4, -1, -1):
         try:
             response = openai_client.embeddings.create(input=texts, model=model)
-        except BadRequestError as error:
+        except (APIConnectionError, APIStatusError) as error:
+            if not retries_remaining:
+                raise
+            if isinstance(error, APIConnectionError):
+                continue
+            transient_status = (
+                error.status_code >= 500
+                or error.status_code in (408, 409)
+                or (error.status_code == 429 and error.code != "insufficient_quota")
+            )
+            if transient_status and error.response.headers.get("x-should-retry") != "false":
+                continue
+            if not isinstance(error, BadRequestError):
+                raise
             message = error.body.get("message") if isinstance(error.body, dict) else None
             context_limit = isinstance(message, str) and message.lower().startswith(
                 "this model's maximum context length is "
@@ -69,10 +81,15 @@ def get_embedding_openai(texts, openai_client,tokenizer,model="text-embedding-3-
                 or error.code in ("context_length_exceeded", "max_tokens_per_request")
                 or error.type == "max_tokens_per_request"
             )
-            if not length_error or attempt == max_attempts - 1:
+            if not length_error:
                 raise
-            threshold -= 500
-            texts = [cut_text_openai(text, tokenizer, threshold) for text in texts]
+            for threshold in shortening_thresholds:
+                shortened = [cut_text_openai(text, tokenizer, threshold) for text in texts]
+                if shortened != texts:
+                    texts = shortened
+                    break
+            else:
+                raise
         else:
             return [item.embedding for item in response.data]
 
