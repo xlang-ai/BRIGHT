@@ -11,7 +11,7 @@ import voyageai
 from tqdm import tqdm,trange
 import torch.nn.functional as F
 from gritlm import GritLM
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 from transformers import AutoTokenizer, AutoModel
 from InstructorEmbedding import INSTRUCTOR
 
@@ -53,35 +53,28 @@ def get_embedding_google(texts,task,model,dimensionality=768):
     return [embedding.values for embedding in embeddings]
 
 def get_embedding_openai(texts, openai_client,tokenizer,model="text-embedding-3-large"):
-    texts =[json.dumps(text.replace("\n", " ")) for text in texts]
-    success = False
+    texts = [json.dumps(text.replace("\n", " ")) for text in texts]
     threshold = 6000
-    count = 0
-    cur_emb = None
-    exec_count = 0
-    while not success:
-        exec_count += 1
-        if exec_count>5:
-            print('execute too many times')
-            exit(0)
+    max_attempts = 5
+    for attempt in range(max_attempts):
         try:
-            emb_obj = openai_client.embeddings.create(input=texts, model=model).data
-            cur_emb = [e.embedding for e in emb_obj]
-            success = True
-        except Exception as e:
-            print(e)
-            count += 1
+            response = openai_client.embeddings.create(input=texts, model=model)
+        except BadRequestError as error:
+            message = error.body.get("message") if isinstance(error.body, dict) else None
+            context_limit = isinstance(message, str) and message.lower().startswith(
+                "this model's maximum context length is "
+            )
+            length_error = (
+                context_limit
+                or error.code in ("context_length_exceeded", "max_tokens_per_request")
+                or error.type == "max_tokens_per_request"
+            )
+            if not length_error or attempt == max_attempts - 1:
+                raise
             threshold -= 500
-            if count>4:
-                print('openai cut',count)
-                exit(0)
-            new_texts = []
-            for t in texts:
-                new_texts.append(cut_text_openai(text=t, tokenizer=tokenizer,threshold=threshold))
-            texts = new_texts
-    if cur_emb is None:
-        raise ValueError("Fail to embed, openai")
-    return cur_emb
+            texts = [cut_text_openai(text, tokenizer, threshold) for text in texts]
+        else:
+            return [item.embedding for item in response.data]
 
 TASK_MAP = {
     'biology': 'Biology',
