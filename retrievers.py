@@ -11,7 +11,7 @@ import voyageai
 from tqdm import tqdm,trange
 import torch.nn.functional as F
 from gritlm import GritLM
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, BadRequestError, OpenAI
 from transformers import AutoTokenizer, AutoModel
 from InstructorEmbedding import INSTRUCTOR
 
@@ -53,35 +53,45 @@ def get_embedding_google(texts,task,model,dimensionality=768):
     return [embedding.values for embedding in embeddings]
 
 def get_embedding_openai(texts, openai_client,tokenizer,model="text-embedding-3-large"):
-    texts =[json.dumps(text.replace("\n", " ")) for text in texts]
-    success = False
-    threshold = 6000
-    count = 0
-    cur_emb = None
-    exec_count = 0
-    while not success:
-        exec_count += 1
-        if exec_count>5:
-            print('execute too many times')
-            exit(0)
+    texts = [json.dumps(text.replace("\n", " ")) for text in texts]
+    shortening_thresholds = iter(range(5500, 3500, -500))
+    for retries_remaining in range(4, -1, -1):
         try:
-            emb_obj = openai_client.embeddings.create(input=texts, model=model).data
-            cur_emb = [e.embedding for e in emb_obj]
-            success = True
-        except Exception as e:
-            print(e)
-            count += 1
-            threshold -= 500
-            if count>4:
-                print('openai cut',count)
-                exit(0)
-            new_texts = []
-            for t in texts:
-                new_texts.append(cut_text_openai(text=t, tokenizer=tokenizer,threshold=threshold))
-            texts = new_texts
-    if cur_emb is None:
-        raise ValueError("Fail to embed, openai")
-    return cur_emb
+            response = openai_client.embeddings.create(input=texts, model=model)
+        except (APIConnectionError, APIStatusError) as error:
+            if not retries_remaining:
+                raise
+            if isinstance(error, APIConnectionError):
+                continue
+            transient_status = (
+                error.status_code >= 500
+                or error.status_code in (408, 409)
+                or (error.status_code == 429 and error.code != "insufficient_quota")
+            )
+            if transient_status and error.response.headers.get("x-should-retry") != "false":
+                continue
+            if not isinstance(error, BadRequestError):
+                raise
+            message = error.body.get("message") if isinstance(error.body, dict) else None
+            context_limit = isinstance(message, str) and message.lower().startswith(
+                "this model's maximum context length is "
+            )
+            length_error = (
+                context_limit
+                or error.code in ("context_length_exceeded", "max_tokens_per_request")
+                or error.type == "max_tokens_per_request"
+            )
+            if not length_error:
+                raise
+            for threshold in shortening_thresholds:
+                shortened = [cut_text_openai(text, tokenizer, threshold) for text in texts]
+                if shortened != texts:
+                    texts = shortened
+                    break
+            else:
+                raise
+        else:
+            return [item.embedding for item in response.data]
 
 TASK_MAP = {
     'biology': 'Biology',
